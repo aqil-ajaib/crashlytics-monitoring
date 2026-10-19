@@ -174,6 +174,17 @@ function alreadyProcessed(eventId: string | undefined): boolean {
   return false;
 }
 
+const BLAME_DISCLAIMER =
+  'Last edited and function details come from git blame on the release branch. They show who last touched the code, not necessarily who caused the crash.';
+const INVESTIGATE_REQUEST = 'Please check this issue and share your findings in this thread.';
+
+// Blank line(s) kept in front of the footer so it reads as a separate note.
+const FOOTER_SPACING = '\n';
+
+function buildFooter(hasBlame: boolean): string {
+  return `${FOOTER_SPACING}_${hasBlame ? `${BLAME_DISCLAIMER} ` : ''}${INVESTIGATE_REQUEST}_`;
+}
+
 function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string) {
   return [
     { type: 'section', text: { type: 'mrkdwn', text } },
@@ -270,6 +281,7 @@ app.message(async ({ message, say, logger, client, body }) => {
           ...(linkLine ? [linkLine] : []),
           ...(lastEditedLine ? [lastEditedLine] : []),
           ...(changedTargetLine ? [changedTargetLine] : []),
+          buildFooter(!!(lastEditedLine || changedTargetLine)),
         ].join('\n'),
         thread_ts: threadTs,
       });
@@ -286,6 +298,7 @@ app.message(async ({ message, say, logger, client, body }) => {
       `👥 *Code owner:* ${mentions.join(', ')}`,
       ...(lastEditedLine ? [lastEditedLine] : []),
       ...(changedTargetLine ? [changedTargetLine] : []),
+      buildFooter(!!(lastEditedLine || changedTargetLine)),
     ].join('\n');
 
     await say({
