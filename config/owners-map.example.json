@@ -2,5 +2,11 @@
   "_comment": "Keys are GitHub handles/teams exactly as they appear in CODEOWNERS (without the @). Copy this file to owners-map.json and fill in real Slack IDs.",
 
   "octocat": { "type": "user", "id": "U0123ABCDE" },
-  "your-org/team-mobile": { "type": "usergroup", "id": "S0123ABCDE" }
+  "your-org/team-mobile": { "type": "usergroup", "id": "S0123ABCDE" },
+
+  "_comment_list": "An entry can also be a list, to mention a team's usergroup and specific people together.",
+  "your-org/team-wealth": [
+    { "type": "usergroup", "id": "S0123ABCDE" },
+    { "type": "user", "id": "U0123ABCDE" }
+  ]
 }

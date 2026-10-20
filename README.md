@@ -105,6 +105,16 @@ For each handle/team that appears in your `CODEOWNERS` file, add an entry:
 }
 ```
 
+To mention a team's usergroup *and* specific people for the same owner, use a
+list instead of a single object (single objects keep working):
+
+```json
+"your-org/team-wealth": [
+  { "type": "usergroup", "id": "S0123ABCDE" },
+  { "type": "user", "id": "U0123ABCDE" }
+]
+```
+
 - User ID: their Slack profile → "..." menu → **Copy member ID**.
 - User group (subteam) ID: Slack admin → People → User groups (or the
   `usergroups.list` API method if you have the right scope).

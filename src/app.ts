@@ -288,8 +288,8 @@ app.message(async ({ message, say, logger, client, body }) => {
       return;
     }
 
-    const mentions = [...new Set(owners.map(
-      (owner) => resolveSlackMention(owner) ?? `\`${owner}\` _(no Slack mapping — add to config/owners-map.json)_`
+    const mentions = [...new Set(owners.flatMap(
+      (owner) => resolveSlackMention(owner) ?? [`\`${owner}\` _(no Slack mapping — add to config/owners-map.json)_`]
     ))];
 
     const replyText = [
