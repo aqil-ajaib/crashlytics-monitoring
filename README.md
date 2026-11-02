@@ -41,6 +41,12 @@ the top stack frame formatted as `ClassName.method (File.kt:123)`. This bot:
 9. Replies in the alert's thread with `chat.postMessage` (`thread_ts` = original message timestamp), `@`-mentioning the CODEOWNERS owner, the file's last editor and the function's last editor, with an **"ACK and will investigate"** button attached.
 10. When someone clicks that button: reacts to the original alert message with `:ackw:`, and posts a follow-up thread reply `@`-mentioning whoever clicked, saying "ACK and will investigate this issue."
 
+**Velocity alerts.** When the alert title contains "Velocity Alert" (crashes
+spiking), the same reply gets a `:rotating_light:` heading, extra mentions from
+`config/velocity-mentions.json`, a different closing line asking for an ACK, and
+is sent with `reply_broadcast: true` so it also appears in the channel. It still
+goes out when the file or owner can't be resolved.
+
 **Known limitation:** this relies on Crashlytics including the `(File.kt:line)`
 pattern in the alert text, which is true for most crashes but may be absent
 for some ANRs or custom non-fatals. When it can't be parsed, the bot just
@@ -115,6 +121,25 @@ list instead of a single object (single objects keep working):
 ]
 ```
 
+For velocity (crash spike) alerts, also list who to mention in addition to the
+code owner. This is a plain list of users and/or usergroups, and the file is
+gitignored like `owners-map.json`, so create it on the Mac mini too:
+
+```bash
+cp config/velocity-mentions.example.json config/velocity-mentions.json
+```
+
+```json
+[
+  { "type": "user", "id": "U0123ABCDE" },
+  { "type": "usergroup", "id": "S0123ABCDE" }
+]
+```
+
+If the file is missing the alert reply still goes out, just without the extra
+mentions. Like the owners map, it's read once at startup, so restart the
+service after editing it.
+
 - User ID: their Slack profile → "..." menu → **Copy member ID**.
 - User group (subteam) ID: Slack admin → People → User groups (or the
   `usergroups.list` API method if you have the right scope).
@@ -180,4 +205,5 @@ tail -f logs/bot.log logs/bot.err.log                  # live logs
 - `src/codeowners.ts` — CODEOWNERS parsing + gitignore-style matching
 - `src/ownerMap.ts` — GitHub handle → Slack mention lookup
 - `config/owners-map.json` — your handle → Slack ID mapping (gitignored; copy from the `.example`)
+- `config/velocity-mentions.json` — extra mentions for crash spike alerts (gitignored; copy from the `.example`)
 - `deploy/` — `launchd` service template + `install.sh` / `update.sh` for running on the Mac mini runner
