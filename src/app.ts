@@ -5,7 +5,7 @@ import { parseCrashMessage, type CrashInfo } from './crashMessageParser';
 import { findFullPath, getCodeownersContent, getFileAtRef, getLastChangeInRange, getLastEditor } from './github';
 import { locateFunction } from './functionLocator';
 import { parseCodeowners, findOwners } from './codeowners';
-import { resolveSlackMention } from './ownerMap';
+import { resolveSlackMention, resolveVelocityMentions } from './ownerMap';
 
 const app = new App({
   token: config.slackBotToken,
@@ -95,17 +95,26 @@ async function resolveSlackIdByEmail(client: WebClient, email: string): Promise<
   return id;
 }
 
-async function buildLastEditedLine(client: WebClient, filePath: string, version?: string): Promise<string | undefined> {
+/** A person to credit in the reply: a Slack mention when we could match them, else their git name. */
+interface Editor {
+  who: string;
+  /** Where the answer came from, already formatted for the normal reply (e.g. ` _(release/2.108.0)_`). */
+  note: string;
+  /** What they last changed, e.g. "Function `onCreate`" or "Line 45". Only set for the line/function lookup. */
+  label?: string;
+}
+
+async function findLastEditor(client: WebClient, filePath: string, version?: string): Promise<Editor | undefined> {
   const editor = await getLastEditor(filePath, version).catch(() => null);
   if (!editor) return undefined;
 
   const slackId = await resolveSlackIdByEmail(client, editor.email);
-  const source = editor.releaseBranch
+  const note = editor.releaseBranch
     ? ` _(${editor.releaseBranch})_`
     : editor.missingReleaseBranch
       ? ` _(${editor.missingReleaseBranch} not found, using ${config.githubBranch ?? 'default branch'})_`
       : '';
-  return `📝 *Last edited by:* ${slackId ? `<@${slackId}>` : editor.name}${source}`;
+  return { who: slackId ? `<@${slackId}>` : editor.name, note };
 }
 
 type Log = { info: (msg: string) => void; warn: (msg: string) => void };
@@ -115,12 +124,12 @@ type Log = { info: (msg: string) => void; warn: (msg: string) => void };
  * we can find it in the source) that crashed, read from the alert version's
  * release branch. Returns nothing when the target can't be pinned down.
  */
-async function buildChangedTargetLine(
+async function findChangedTargetEditor(
   client: WebClient,
   filePath: string,
   crash: CrashInfo,
   logger: Log,
-): Promise<string | undefined> {
+): Promise<Editor | undefined> {
   if (!crash.line && !crash.methodName) return undefined;
 
   try {
@@ -148,11 +157,48 @@ async function buildChangedTargetLine(
     if (!change) return undefined;
 
     const slackId = await resolveSlackIdByEmail(client, change.email);
-    return `🔧 *${label} last changed by:* ${slackId ? `<@${slackId}>` : change.name} _(${change.date.slice(0, 10)})_`;
+    return { who: slackId ? `<@${slackId}>` : change.name, note: ` _(${change.date.slice(0, 10)})_`, label };
   } catch (err) {
     logger.warn(`Failed to blame ${crash.methodName ?? `line ${crash.line}`} in ${filePath}: ${err}`);
     return undefined;
   }
+}
+
+const formatLastEditedLine = (editor: Editor) => `📝 *Last edited by:* ${editor.who}${editor.note}`;
+const formatChangedTargetLine = (editor: Editor) => `🔧 *${editor.label} last changed by:* ${editor.who}${editor.note}`;
+
+/**
+ * The compact details block for a velocity alert: just where, who owns it and
+ * who touched it last, then the link and full path, so the ACK request stays
+ * easy to spot.
+ */
+function buildVelocityDetails(p: {
+  filePath: string;
+  crash: CrashInfo;
+  ownerMentions: string[];
+  lastEdited?: Editor;
+  changedTarget?: Editor;
+  linkLine?: string;
+}): string[] {
+  const fileName = p.filePath.split('/').pop()!;
+  const where = [
+    `\`${fileName}${p.crash.line ? `:${p.crash.line}` : ''}\``,
+    ...(p.crash.methodName ? [`\`${p.crash.methodName}\``] : []),
+    ...(p.crash.version ? [`v${p.crash.version}`] : []),
+  ].join(' · ');
+
+  const changedBy = [
+    ...(p.lastEdited ? [`${p.lastEdited.who} (file)`] : []),
+    ...(p.changedTarget ? [`${p.changedTarget.who} (${p.crash.line ? 'line' : 'function'})`] : []),
+  ];
+
+  return [
+    `• *Where:* ${where}`,
+    `• *Code owner:* ${p.ownerMentions.length > 0 ? p.ownerMentions.join(', ') : '_no CODEOWNERS entry matches this path_'}`,
+    ...(changedBy.length > 0 ? [`• *Last changed by:* ${changedBy.join(', ')}`] : []),
+    [p.linkLine, `\`${p.filePath}\``].filter(Boolean).join(' · '),
+    buildFooter(false, true),
+  ];
 }
 
 // Slack redelivers the same event (same event_id) if we don't ack within its
@@ -181,8 +227,19 @@ const INVESTIGATE_REQUEST = 'Please check this issue and share your findings in 
 // Blank line(s) kept in front of the footer so it reads as a separate note.
 const FOOTER_SPACING = '\n';
 
-function buildFooter(hasBlame: boolean): string {
-  return `${FOOTER_SPACING}_${hasBlame ? `${BLAME_DISCLAIMER} ` : ''}${INVESTIGATE_REQUEST}_`;
+const VELOCITY_HEADER = ':rotating-light-red: *Crash spike: needs attention now*';
+const VELOCITY_SUMMARY = 'Crashes for this issue are rising fast in the last hour.';
+const VELOCITY_REQUEST = 'Please click the ACK button so we know someone is on it, then share your findings in this thread.';
+
+function buildFooter(hasBlame: boolean, urgent: boolean): string {
+  const request = urgent ? VELOCITY_REQUEST : INVESTIGATE_REQUEST;
+  return `${FOOTER_SPACING}_${hasBlame ? `${BLAME_DISCLAIMER} ` : ''}${request}_`;
+}
+
+/** Heading and extra mentions put in front of the reply to a velocity alert. */
+function buildVelocityIntro(): string[] {
+  const mentions = resolveVelocityMentions();
+  return [VELOCITY_HEADER, ...(mentions.length > 0 ? [mentions.join(' ')] : []), VELOCITY_SUMMARY, ''];
 }
 
 function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string) {
@@ -203,7 +260,7 @@ function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string) 
   ];
 }
 
-app.message(async ({ message, say, logger, client, body }) => {
+app.message(async ({ message, logger, client, body }) => {
   const msg = message as Record<string, any>;
 
   logger.info(`[debug] received message event: channel=${msg.channel} subtype=${msg.subtype} text=${JSON.stringify(msg.text ?? '').slice(0, 200)}`);
@@ -225,18 +282,39 @@ app.message(async ({ message, say, logger, client, body }) => {
 
   const threadTs = msg.thread_ts || msg.ts;
 
+  const urgent = crash.isVelocityAlert;
+  const linkLine = crash.crashLink ? `🔗 <${crash.crashLink}|Open in Crashlytics>` : undefined;
+
+  // A velocity alert always gets a reply with the ACK button, broadcast to the
+  // channel, even when we can't resolve the file or owner: the spike itself is
+  // the news.
+  const reply = (lines: string[], withAck: boolean) => {
+    const text = [...(urgent ? buildVelocityIntro() : []), ...lines].join('\n');
+    const base = { channel: msg.channel, text, thread_ts: threadTs, reply_broadcast: urgent };
+    return withAck || urgent
+      ? client.chat.postMessage({ ...base, blocks: buildOwnerReplyBlocks(text, msg.channel, threadTs) })
+      : client.chat.postMessage(base);
+  };
+
   const candidateFilenames = crash.file
     ? [crash.file]
     : crash.className
       ? candidateFilenamesForClass(crash.className)
       : [];
 
-  if (candidateFilenames.length === 0) {
-    logger.info('Crashlytics alert detected but no file/class name could be extracted from the message text.');
-    return;
-  }
-
   try {
+    if (candidateFilenames.length === 0) {
+      logger.info('Crashlytics alert detected but no file/class name could be extracted from the message text.');
+      if (urgent) {
+        await reply([
+          "Couldn't work out the crashing file from this alert.",
+          ...(linkLine ? [linkLine] : []),
+          buildFooter(false, true),
+        ], true);
+      }
+      return;
+    }
+
     let candidatePaths: string[] = [];
     let matchedFilename = candidateFilenames[0];
     for (const filename of candidateFilenames) {
@@ -247,16 +325,12 @@ app.message(async ({ message, say, logger, client, body }) => {
       }
     }
 
-    const linkLine = crash.crashLink ? `🔗 <${crash.crashLink}|Open in Crashlytics>` : undefined;
-
     if (candidatePaths.length === 0) {
-      await say({
-        text: [
-          `Couldn't find \`${candidateFilenames.join('` or `')}\` in ${config.githubOwner}/${config.githubRepo} to resolve a code owner.`,
-          ...(linkLine ? [linkLine] : []),
-        ].join('\n'),
-        thread_ts: threadTs,
-      });
+      await reply([
+        `Couldn't find \`${candidateFilenames.join('` or `')}\` in ${config.githubOwner}/${config.githubRepo} to resolve a code owner.`,
+        ...(linkLine ? [linkLine] : []),
+        ...(urgent ? [buildFooter(false, true)] : []),
+      ], false);
       return;
     }
 
@@ -269,43 +343,42 @@ app.message(async ({ message, say, logger, client, body }) => {
     const entries = parseCodeowners(codeownersContent);
     const owners = findOwners(filePath, entries);
 
-    const [lastEditedLine, changedTargetLine] = await Promise.all([
-      buildLastEditedLine(client, filePath, crash.version),
-      buildChangedTargetLine(client, filePath, crash, logger),
+    const [lastEdited, changedTarget] = await Promise.all([
+      findLastEditor(client, filePath, crash.version),
+      findChangedTargetEditor(client, filePath, crash, logger),
     ]);
-
-    if (owners.length === 0) {
-      await say({
-        text: [
-          `Crash traced to \`${filePath}\`, but no CODEOWNERS entry matches this path.`,
-          ...(linkLine ? [linkLine] : []),
-          ...(lastEditedLine ? [lastEditedLine] : []),
-          ...(changedTargetLine ? [changedTargetLine] : []),
-          buildFooter(!!(lastEditedLine || changedTargetLine)),
-        ].join('\n'),
-        thread_ts: threadTs,
-      });
-      return;
-    }
 
     const mentions = [...new Set(owners.flatMap(
       (owner) => resolveSlackMention(owner) ?? [`\`${owner}\` _(no Slack mapping — add to config/owners-map.json)_`]
     ))];
 
-    const replyText = [
+    if (urgent) {
+      await reply(buildVelocityDetails({ filePath, crash, ownerMentions: mentions, lastEdited, changedTarget, linkLine }), true);
+      return;
+    }
+
+    const lastEditedLine = lastEdited && formatLastEditedLine(lastEdited);
+    const changedTargetLine = changedTarget && formatChangedTargetLine(changedTarget);
+
+    if (owners.length === 0) {
+      await reply([
+        `Crash traced to \`${filePath}\`, but no CODEOWNERS entry matches this path.`,
+        ...(linkLine ? [linkLine] : []),
+        ...(lastEditedLine ? [lastEditedLine] : []),
+        ...(changedTargetLine ? [changedTargetLine] : []),
+        buildFooter(!!(lastEditedLine || changedTargetLine), false),
+      ], false);
+      return;
+    }
+
+    await reply([
       `📂 *Crash traced to* \`${filePath}\`${crash.line ? `:${crash.line}` : ''}`,
       ...(linkLine ? [linkLine] : []),
       `👥 *Code owner:* ${mentions.join(', ')}`,
       ...(lastEditedLine ? [lastEditedLine] : []),
       ...(changedTargetLine ? [changedTargetLine] : []),
-      buildFooter(!!(lastEditedLine || changedTargetLine)),
-    ].join('\n');
-
-    await say({
-      text: replyText,
-      thread_ts: threadTs,
-      blocks: buildOwnerReplyBlocks(replyText, msg.channel, threadTs),
-    });
+      buildFooter(!!(lastEditedLine || changedTargetLine), false),
+    ], true);
   } catch (err) {
     logger.error('Failed to resolve code owner for crash alert', err);
   }
