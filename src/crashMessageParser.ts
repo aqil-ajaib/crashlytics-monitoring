@@ -11,6 +11,8 @@
 
 export interface CrashInfo {
   isCrashlyticsAlert: boolean;
+  /** Firebase's "Velocity Alert! Crashes are spiking..." alert, as opposed to a new or regressed issue. */
+  isVelocityAlert: boolean;
   file?: string;
   line?: number;
   className?: string;
@@ -20,6 +22,7 @@ export interface CrashInfo {
   text: string;
 }
 
+const VELOCITY_ALERT_PATTERN = /velocity alert/i;
 const FIREBASE_LINK_PATTERN = /console\.firebase\.google\.com\/[^\s|>]*\/crashlytics\//i;
 const CRASH_LINK_PATTERN = /(https?:\/\/console\.firebase\.google\.com\/[^\s|>]+)/i;
 const FRAME_PATTERN = /\(([A-Za-z_$][\w$]*\.(?:kt|java)):(\d+)\)/;
@@ -169,6 +172,11 @@ function deriveMethodName(qualifiedName: string): string | undefined {
 }
 
 export function parseCrashMessage(message: Record<string, any>): CrashInfo {
+  const crash = parseCrashFields(message);
+  return { ...crash, isVelocityAlert: crash.isCrashlyticsAlert && VELOCITY_ALERT_PATTERN.test(crash.text) };
+}
+
+function parseCrashFields(message: Record<string, any>): Omit<CrashInfo, 'isVelocityAlert'> {
   const text = collectMessageText(message);
   const isCrashlyticsAlert = looksLikeCrashlyticsAlert(text);
 
