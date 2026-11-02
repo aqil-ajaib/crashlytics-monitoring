@@ -25,4 +25,8 @@ export const config = {
   ownersMapPath: process.env.OWNERS_MAP_PATH
     ? path.resolve(process.cwd(), process.env.OWNERS_MAP_PATH)
     : path.resolve(process.cwd(), 'config', 'owners-map.json'),
+
+  velocityMentionsPath: process.env.VELOCITY_MENTIONS_PATH
+    ? path.resolve(process.cwd(), process.env.VELOCITY_MENTIONS_PATH)
+    : path.resolve(process.cwd(), 'config', 'velocity-mentions.json'),
 };

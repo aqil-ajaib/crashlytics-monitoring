@@ -4,3 +4,4 @@ dist/
 config/owners-map.json
 logs/
 .DS_Store
+config/velocity-mentions.json
