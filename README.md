@@ -47,6 +47,36 @@ spiking), the same reply gets a `:rotating_light:` heading, extra mentions from
 is sent with `reply_broadcast: true` so it also appears in the channel. It still
 goes out when the file or owner can't be resolved.
 
+**Crash detail button (optional).** When `DETAIL_WORKFLOW_FILE` is set, the
+reply gets a second button, **"Suggest repro and fix"**. A click starts that
+workflow in the target repo with `workflow_dispatch` and posts a short "on it"
+note in the thread. The workflow does the analysis and posts the answer back
+into the same thread; this bot only starts it. One run per alert at a time: a
+second click within 15 minutes gets an ephemeral "already requested" note, and
+after that it can be started again (the bot can't see whether the job
+succeeded). The button only appears on
+replies that already carry the ACK button, so not when the file has no
+CODEOWNERS entry or can't be found.
+
+The workflow must declare exactly these `workflow_dispatch` inputs (GitHub
+rejects a dispatch that sends an undeclared one), all strings, empty when the
+alert didn't carry the value:
+
+| input | example |
+| --- | --- |
+| `channel` | `C0123456789` |
+| `thread_ts` | `1700000000.000100` (the alert message, reply here) |
+| `file_path` | `app/src/main/java/com/example/MainActivity.kt` |
+| `line` | `45` |
+| `method` | `onCreate` |
+| `version` | `1.2.3` (check out `release/<version>` if it exists) |
+| `issue_url` | the Crashlytics issue link, without its query string |
+| `requested_by` | Slack user ID of whoever clicked |
+
+Everything in these inputs comes from the alert text, so the workflow should
+treat it as untrusted: pass it through `env:`, never inline `${{ inputs.* }}`
+in a `run:` script.
+
 **Known limitation:** this relies on Crashlytics including the `(File.kt:line)`
 pattern in the alert text, which is true for most crashes but may be absent
 for some ANRs or custom non-fatals. When it can't be parsed, the bot just
@@ -91,6 +121,10 @@ event/interactivity changes only take effect after reinstalling.
 Create a token that can read your Android repo's contents:
 - Fine-grained PAT with **Contents: Read-only** on the target repo, or
 - Classic PAT with the `repo` scope (if the repo is private).
+
+For the optional crash detail button the token also needs to start a workflow:
+add **Actions: Read and write** to the fine-grained PAT (the classic `repo`
+scope already covers it).
 
 Set `GITHUB_TOKEN`, `GITHUB_OWNER`, `GITHUB_REPO`. `GITHUB_BRANCH` and
 `CODEOWNERS_PATH` are optional (default to the repo's default branch and

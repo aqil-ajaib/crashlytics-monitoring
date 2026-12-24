@@ -1,8 +1,9 @@
 import { App, LogLevel } from '@slack/bolt';
 import type { WebClient } from '@slack/web-api';
 import { config } from './config';
+import { TTLCache } from './cache';
 import { parseCrashMessage, type CrashInfo } from './crashMessageParser';
-import { findFullPath, getCodeownersContent, getFileAtRef, getLastChangeInRange, getLastEditor } from './github';
+import { dispatchDetailWorkflow, findFullPath, getCodeownersContent, getFileAtRef, getLastChangeInRange, getLastEditor } from './github';
 import { locateFunction } from './functionLocator';
 import { parseCodeowners, findOwners } from './codeowners';
 import { resolveSlackMention, resolveVelocityMentions } from './ownerMap';
@@ -16,6 +17,19 @@ const app = new App({
 
 const ACK_ACTION_ID = 'ack_investigate';
 const ACK_EMOJI = 'ackw';
+
+const DETAIL_ACTION_ID = 'detail_investigate';
+// Slack rejects the whole message when a button value is longer than this.
+const MAX_BUTTON_VALUE_LENGTH = 2000;
+
+/** What the "Suggest repro and fix" button hands to the crash-detail workflow. */
+interface DetailTarget {
+  filePath: string;
+  line?: number;
+  methodName?: string;
+  version?: string;
+  crashLink?: string;
+}
 
 /**
  * Kotlin compiles top-level functions/properties (ones not inside a class)
@@ -242,7 +256,11 @@ function buildVelocityIntro(): string[] {
   return [VELOCITY_HEADER, ...(mentions.length > 0 ? [mentions.join(' ')] : []), VELOCITY_SUMMARY, ''];
 }
 
-function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string) {
+function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string, detail?: DetailTarget) {
+  // The detail button is optional: it never gets to break the owner reply.
+  const detailValue = config.detailWorkflow && detail ? JSON.stringify({ channel, parentTs, ...detail }) : undefined;
+  const showDetail = !!detailValue && detailValue.length <= MAX_BUTTON_VALUE_LENGTH;
+
   return [
     { type: 'section', text: { type: 'mrkdwn', text } },
     {
@@ -255,6 +273,14 @@ function buildOwnerReplyBlocks(text: string, channel: string, parentTs: string) 
           text: { type: 'plain_text', text: 'ACK and will investigate', emoji: true },
           value: JSON.stringify({ channel, parentTs }),
         },
+        ...(showDetail
+          ? [{
+              type: 'button',
+              action_id: DETAIL_ACTION_ID,
+              text: { type: 'plain_text', text: 'Suggest repro and fix', emoji: true },
+              value: detailValue,
+            }]
+          : []),
       ],
     },
   ];
@@ -288,11 +314,11 @@ app.message(async ({ message, logger, client, body }) => {
   // A velocity alert always gets a reply with the ACK button, broadcast to the
   // channel, even when we can't resolve the file or owner: the spike itself is
   // the news.
-  const reply = (lines: string[], withAck: boolean) => {
+  const reply = (lines: string[], withAck: boolean, detail?: DetailTarget) => {
     const text = [...(urgent ? buildVelocityIntro() : []), ...lines].join('\n');
     const base = { channel: msg.channel, text, thread_ts: threadTs, reply_broadcast: urgent };
     return withAck || urgent
-      ? client.chat.postMessage({ ...base, blocks: buildOwnerReplyBlocks(text, msg.channel, threadTs) })
+      ? client.chat.postMessage({ ...base, blocks: buildOwnerReplyBlocks(text, msg.channel, threadTs, detail) })
       : client.chat.postMessage(base);
   };
 
@@ -352,8 +378,17 @@ app.message(async ({ message, logger, client, body }) => {
       (owner) => resolveSlackMention(owner) ?? [`\`${owner}\` _(no Slack mapping — add to config/owners-map.json)_`]
     ))];
 
+    const detail: DetailTarget = {
+      filePath,
+      line: crash.line,
+      methodName: crash.methodName,
+      version: crash.version,
+      // Drop the utm_* query string: the issue URL alone identifies the crash.
+      crashLink: crash.crashLink?.split('?')[0],
+    };
+
     if (urgent) {
-      await reply(buildVelocityDetails({ filePath, crash, ownerMentions: mentions, lastEdited, changedTarget, linkLine }), true);
+      await reply(buildVelocityDetails({ filePath, crash, ownerMentions: mentions, lastEdited, changedTarget, linkLine }), true, detail);
       return;
     }
 
@@ -378,7 +413,7 @@ app.message(async ({ message, logger, client, body }) => {
       ...(lastEditedLine ? [lastEditedLine] : []),
       ...(changedTargetLine ? [changedTargetLine] : []),
       buildFooter(!!(lastEditedLine || changedTargetLine), false),
-    ], true);
+    ], true, detail);
   } catch (err) {
     logger.error('Failed to resolve code owner for crash alert', err);
   }
@@ -417,6 +452,79 @@ app.action(ACK_ACTION_ID, async ({ ack, body, client, logger }) => {
     thread_ts: payload.parentTs,
     text: `<@${clickerId}> ACK and will investigate this issue :siappak:`,
     reply_broadcast: true,
+  });
+});
+
+// One detail run per alert thread at a time: each run costs a model call and
+// a second one would only repeat the answer. A dispatch that GitHub accepted
+// can still fail later inside the job, and the bot never hears about it, so
+// the lock expires instead of holding forever.
+const DETAIL_RETRY_AFTER_MS = 15 * 60 * 1000;
+const detailRequested = new TTLCache<boolean>(DETAIL_RETRY_AFTER_MS);
+
+const asInput = (value: unknown): string => (value == null ? '' : String(value));
+
+app.action(DETAIL_ACTION_ID, async ({ ack, body, client, logger }) => {
+  await ack();
+
+  const actionBody = body as Record<string, any>;
+  const rawValue = actionBody.actions?.[0]?.value;
+  const clickerId = actionBody.user?.id;
+  if (!rawValue || !clickerId || !config.detailWorkflow) return;
+
+  let payload: { channel: string; parentTs: string } & DetailTarget;
+  try {
+    payload = JSON.parse(rawValue);
+  } catch {
+    logger.error(`Failed to parse detail button value: ${rawValue}`);
+    return;
+  }
+
+  const { channel, parentTs } = payload;
+  if (typeof channel !== 'string' || typeof parentTs !== 'string' || typeof payload.filePath !== 'string') {
+    logger.error(`Detail button value is missing channel, parentTs or filePath: ${rawValue}`);
+    return;
+  }
+
+  const key = `${channel}:${parentTs}`;
+  if (detailRequested.get(key)) {
+    await client.chat.postEphemeral({
+      channel,
+      user: clickerId,
+      thread_ts: parentTs,
+      text: 'A crash detail run was already requested for this alert. The answer lands in this thread; if nothing shows up in 15 minutes, click again.',
+    });
+    return;
+  }
+  detailRequested.set(key, true);
+
+  try {
+    await dispatchDetailWorkflow(config.detailWorkflow, {
+      channel,
+      thread_ts: parentTs,
+      file_path: payload.filePath,
+      line: asInput(payload.line),
+      method: asInput(payload.methodName),
+      version: asInput(payload.version),
+      issue_url: asInput(payload.crashLink),
+      requested_by: clickerId,
+    });
+  } catch (err) {
+    // Let the next click try again.
+    detailRequested.set(key, false);
+    logger.error('Failed to dispatch the crash detail workflow', err);
+    await client.chat.postMessage({
+      channel,
+      thread_ts: parentTs,
+      text: `<@${clickerId}> couldn't start the crash detail run. Check the bot logs.`,
+    });
+    return;
+  }
+
+  await client.chat.postMessage({
+    channel,
+    thread_ts: parentTs,
+    text: `🔎 <@${clickerId}> asked for steps to reproduce and a suggested fix. The answer lands in this thread in a few minutes.`,
   });
 });
 
