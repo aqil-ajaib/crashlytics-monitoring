@@ -178,6 +178,27 @@ export async function getLastChangeInRange(filePath: string, ref: string, startL
   return latest;
 }
 
+/**
+ * Starts the crash-detail workflow in the target repo (workflow_dispatch) on
+ * the default branch. Needs "Actions: Read and write" on the token. GitHub
+ * rejects any input the workflow doesn't declare, so the keys must match its
+ * `inputs:` exactly.
+ */
+export async function dispatchDetailWorkflow(workflowFile: string, inputs: Record<string, string>): Promise<void> {
+  const ref = config.githubBranch ?? (await octokit.rest.repos.get({
+    owner: config.githubOwner,
+    repo: config.githubRepo,
+  })).data.default_branch;
+
+  await octokit.rest.actions.createWorkflowDispatch({
+    owner: config.githubOwner,
+    repo: config.githubRepo,
+    workflow_id: workflowFile,
+    ref,
+    inputs,
+  });
+}
+
 export async function getCodeownersContent(): Promise<string> {
   const cached = codeownersCache.get('codeowners');
   if (cached) return cached;

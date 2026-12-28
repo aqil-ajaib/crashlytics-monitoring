@@ -22,6 +22,9 @@ export const config = {
   githubBranch: process.env.GITHUB_BRANCH,
   codeownersPath: process.env.CODEOWNERS_PATH || '.github/CODEOWNERS',
 
+  /** Workflow file in the target repo that the "Suggest repro and fix" button starts. Unset = no button. */
+  detailWorkflow: process.env.DETAIL_WORKFLOW_FILE,
+
   ownersMapPath: process.env.OWNERS_MAP_PATH
     ? path.resolve(process.cwd(), process.env.OWNERS_MAP_PATH)
     : path.resolve(process.cwd(), 'config', 'owners-map.json'),
