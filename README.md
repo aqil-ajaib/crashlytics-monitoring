@@ -56,7 +56,9 @@ second click within 15 minutes gets an ephemeral "already requested" note, and
 after that it can be started again (the bot can't see whether the job
 succeeded). The button only appears on
 replies that already carry the ACK button, so not when the file has no
-CODEOWNERS entry or can't be found.
+CODEOWNERS entry or can't be found. It is also left out when more than one
+file in the repo has the crashing file's name: the bot then only guesses which
+one crashed, and the workflow would analyze that guess as if it were exact.
 
 The workflow must declare exactly these `workflow_dispatch` inputs (GitHub
 rejects a dispatch that sends an undeclared one), all strings, empty when the

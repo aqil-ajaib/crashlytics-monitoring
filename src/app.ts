@@ -21,6 +21,8 @@ const ACK_EMOJI = 'ackw';
 const DETAIL_ACTION_ID = 'detail_investigate';
 // Slack rejects the whole message when a button value is longer than this.
 const MAX_BUTTON_VALUE_LENGTH = 2000;
+// The link is parsed out of the alert text and ends up as a workflow input, so only plain URL characters pass.
+const SAFE_CRASH_LINK = /^https:\/\/console\.firebase\.google\.com\/[\w\-.:\/%]+$/;
 
 /** What the "Suggest repro and fix" button hands to the crash-detail workflow. */
 interface DetailTarget {
@@ -378,14 +380,18 @@ app.message(async ({ message, logger, client, body }) => {
       (owner) => resolveSlackMention(owner) ?? [`\`${owner}\` _(no Slack mapping — add to config/owners-map.json)_`]
     ))];
 
-    const detail: DetailTarget = {
-      filePath,
-      line: crash.line,
-      methodName: crash.methodName,
-      version: crash.version,
-      // Drop the utm_* query string: the issue URL alone identifies the crash.
-      crashLink: crash.crashLink?.split('?')[0],
-    };
+    // Drop the utm_* query string: the issue URL alone identifies the crash.
+    const issueUrl = crash.crashLink?.split('?')[0];
+    // With several files of this name, filePath is only a guess: no detail button, since the job would take it as exact.
+    const detail: DetailTarget | undefined = candidatePaths.length === 1
+      ? {
+          filePath,
+          line: crash.line,
+          methodName: crash.methodName,
+          version: crash.version,
+          crashLink: issueUrl && SAFE_CRASH_LINK.test(issueUrl) ? issueUrl : undefined,
+        }
+      : undefined;
 
     if (urgent) {
       await reply(buildVelocityDetails({ filePath, crash, ownerMentions: mentions, lastEdited, changedTarget, linkLine }), true, detail);
